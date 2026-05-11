@@ -1,0 +1,609 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MVNENV_ROOT="${MVNENV_ROOT:-$HOME/.mvnenv}"
+MVNENV_VERSIONS_DIR="$MVNENV_ROOT/versions"
+MVNENV_SHIMS_DIR="$MVNENV_ROOT/shims"
+MVNENV_GLOBAL_FILE="$MVNENV_ROOT/version"
+MVNENV_LOCAL_FILENAME=".maven-version"
+MVNENV_SELF_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
+
+usage() {
+  cat <<'USAGE'
+Usage: mvnenv <command> [options]
+
+Commands:
+  init -                 Print shell integration script
+  root                   Show MVNENV root path
+  add [--name N] <home> Add a Maven installation directory
+  install <version>      Download and install a Maven version, then add to mvnenv
+  remove <version>       Remove a managed Maven version
+  versions               List all managed versions
+  global <version>       Set global Maven version
+  global --unset         Unset global Maven version (fallback to system)
+  local <version>        Set local Maven version in .maven-version
+  local --unset          Remove .maven-version from current directory
+  shell <version>        Print export command for MVNENV_VERSION
+  shell --unset          Print unset command for MVNENV_VERSION
+  current                Show current resolved version
+  which [cmd]            Show command path for active version (default: mvn)
+  exec <cmd> [args...]   Execute command with active Maven version
+  rehash                 Rebuild shims
+  doctor                 Validate mvnenv setup
+  help                   Show this help
+
+Examples:
+  mvnenv add /opt/apache-maven-3.9.9
+  mvnenv install 3.9.15
+  mvnenv global 3.9.9
+  mvnenv local 3.8.8
+  mvnenv exec mvn -v
+USAGE
+}
+
+err() {
+  echo "mvnenv: $*" >&2
+  exit 1
+}
+
+note() {
+  echo "mvnenv: $*"
+}
+
+ensure_dirs() {
+  mkdir -p "$MVNENV_VERSIONS_DIR" "$MVNENV_SHIMS_DIR"
+}
+
+trim() {
+  local s="$1"
+  s="${s#${s%%[![:space:]]*}}"
+  s="${s%${s##*[![:space:]]}}"
+  printf '%s' "$s"
+}
+
+abspath() {
+  local p="$1"
+  if [[ -d "$p" ]]; then
+    (cd "$p" && pwd -P)
+  else
+    local d
+    d=$(dirname "$p")
+    local b
+    b=$(basename "$p")
+    (cd "$d" && printf '%s/%s\n' "$(pwd -P)" "$b")
+  fi
+}
+
+is_valid_name() {
+  [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+download_file() {
+  local url="$1"
+  local out="$2"
+
+  if command -v curl >/dev/null 2>&1; then
+    curl --fail --location --silent --show-error --retry 2 --output "$out" "$url"
+    return $?
+  fi
+
+  if command -v wget >/dev/null 2>&1; then
+    wget --quiet --tries=3 --output-document="$out" "$url"
+    return $?
+  fi
+
+  return 127
+}
+
+discover_maven_home() {
+  local extract_dir="$1"
+  local candidate
+
+  for candidate in "$extract_dir"/*; do
+    if [[ -d "$candidate" && -x "$candidate/bin/mvn" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  if [[ -x "$extract_dir/bin/mvn" ]]; then
+    printf '%s\n' "$extract_dir"
+    return 0
+  fi
+
+  return 1
+}
+
+extract_maven_version() {
+  local home="$1"
+  local out first
+  out="$($home/bin/mvn -v 2>/dev/null || true)"
+  first=$(printf '%s\n' "$out" | head -n1)
+  if [[ "$first" =~ Apache[[:space:]]+Maven[[:space:]]+([^[:space:]]+) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
+version_exists() {
+  [[ -e "$MVNENV_VERSIONS_DIR/$1" ]]
+}
+
+active_local_file() {
+  local dir="$PWD"
+  while true; do
+    if [[ -f "$dir/$MVNENV_LOCAL_FILENAME" ]]; then
+      printf '%s\n' "$dir/$MVNENV_LOCAL_FILENAME"
+      return 0
+    fi
+    [[ "$dir" == "/" ]] && break
+    dir=$(dirname "$dir")
+  done
+  return 1
+}
+
+# Globals populated by resolve_version.
+RESOLVED_VERSION=""
+RESOLVED_SOURCE=""
+
+resolve_version() {
+  if [[ -n "${MVNENV_VERSION:-}" ]]; then
+    RESOLVED_VERSION="$MVNENV_VERSION"
+    RESOLVED_SOURCE="MVNENV_VERSION"
+    return 0
+  fi
+
+  local local_file
+  if local_file=$(active_local_file); then
+    local v
+    v=$(trim "$(head -n1 "$local_file" 2>/dev/null || true)")
+    if [[ -n "$v" ]]; then
+      RESOLVED_VERSION="$v"
+      RESOLVED_SOURCE="$local_file"
+      return 0
+    fi
+  fi
+
+  if [[ -f "$MVNENV_GLOBAL_FILE" ]]; then
+    local gv
+    gv=$(trim "$(head -n1 "$MVNENV_GLOBAL_FILE" 2>/dev/null || true)")
+    if [[ -n "$gv" ]]; then
+      RESOLVED_VERSION="$gv"
+      RESOLVED_SOURCE="$MVNENV_GLOBAL_FILE"
+      return 0
+    fi
+  fi
+
+  RESOLVED_VERSION="system"
+  RESOLVED_SOURCE="system"
+  return 0
+}
+
+system_which() {
+  local cmd="$1"
+  local pdir
+  IFS=':' read -r -a path_dirs <<<"$PATH"
+  for pdir in "${path_dirs[@]}"; do
+    [[ "$pdir" == "$MVNENV_SHIMS_DIR" ]] && continue
+    [[ -x "$pdir/$cmd" ]] && {
+      printf '%s\n' "$pdir/$cmd"
+      return 0
+    }
+  done
+  return 1
+}
+
+command_path_for_version() {
+  local version="$1"
+  local cmd="$2"
+
+  if [[ "$version" == "system" ]]; then
+    system_which "$cmd" || return 1
+    return 0
+  fi
+
+  local home="$MVNENV_VERSIONS_DIR/$version"
+  [[ -e "$home" ]] || return 1
+  local target="$home/bin/$cmd"
+  [[ -x "$target" ]] || return 1
+  printf '%s\n' "$target"
+}
+
+assert_known_version() {
+  local v="$1"
+  [[ "$v" == "system" ]] && return 0
+  version_exists "$v" || err "unknown version '$v'"
+}
+
+cmd_init() {
+  [[ "${1:-}" == "-" ]] || err "usage: mvnenv init -"
+
+  cat <<'INIT'
+export MVNENV_ROOT="${MVNENV_ROOT:-$HOME/.mvnenv}"
+export PATH="$MVNENV_ROOT/shims:$PATH"
+
+mvnenv() {
+  local command
+  command="${1:-}"
+  [ "$#" -gt 0 ] && shift
+
+  case "$command" in
+    "")
+      command mvnenv
+      ;;
+    shell)
+      eval "$(command mvnenv shell "$@")"
+      ;;
+    *)
+      command mvnenv "$command" "$@"
+      ;;
+  esac
+}
+INIT
+}
+
+cmd_root() {
+  printf '%s\n' "$MVNENV_ROOT"
+}
+
+cmd_add() {
+  ensure_dirs
+
+  local name=""
+  if [[ "${1:-}" == "--name" ]]; then
+    [[ $# -ge 3 ]] || err "usage: mvnenv add [--name N] <maven-home>"
+    name="$2"
+    shift 2
+  fi
+
+  [[ $# -eq 1 ]] || err "usage: mvnenv add [--name N] <maven-home>"
+
+  local home
+  home=$(abspath "$1")
+  [[ -d "$home" ]] || err "not a directory: $home"
+  [[ -x "$home/bin/mvn" ]] || err "missing executable: $home/bin/mvn"
+
+  if [[ -z "$name" ]]; then
+    if ! name=$(extract_maven_version "$home"); then
+      name=$(basename "$home")
+    fi
+  fi
+
+  is_valid_name "$name" || err "invalid version name '$name' (allowed: A-Z a-z 0-9 . _ -)"
+
+  local target="$MVNENV_VERSIONS_DIR/$name"
+  if [[ -e "$target" ]]; then
+    local current
+    current=$(abspath "$target")
+    if [[ "$current" != "$home" ]]; then
+      err "version '$name' already exists and points to: $current"
+    fi
+    note "version '$name' already exists"
+    return 0
+  fi
+
+  ln -s "$home" "$target"
+  note "added $name -> $home"
+}
+
+cmd_install() {
+  ensure_dirs
+
+  local usage_text="usage: mvnenv install [--url URL] [--name N] [--force] <version>"
+  local custom_url=""
+  local version_name=""
+  local force=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --url)
+        [[ $# -ge 2 ]] || err "$usage_text"
+        custom_url="$2"
+        shift 2
+        ;;
+      --name)
+        [[ $# -ge 2 ]] || err "$usage_text"
+        version_name="$2"
+        shift 2
+        ;;
+      --force)
+        force=1
+        shift
+        ;;
+      --help|-h)
+        echo "$usage_text"
+        return 0
+        ;;
+      --*)
+        err "unknown option: $1"
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  [[ $# -eq 1 ]] || err "$usage_text"
+  local version="$1"
+  [[ -n "$version" ]] || err "$usage_text"
+
+  if [[ -z "$version_name" ]]; then
+    version_name="$version"
+  fi
+  is_valid_name "$version_name" || err "invalid version name '$version_name' (allowed: A-Z a-z 0-9 . _ -)"
+
+  local install_root="$MVNENV_ROOT/installs"
+  local install_home="$install_root/apache-maven-$version"
+  local target="$MVNENV_VERSIONS_DIR/$version_name"
+  local archive_name="apache-maven-$version-bin.tar.gz"
+  local base_url download_url
+
+  if [[ -n "$custom_url" ]]; then
+    download_url="$custom_url"
+  else
+    base_url="${MVNENV_ARCHIVE_BASE_URL:-https://archive.apache.org/dist/maven/maven-3}"
+    base_url="${base_url%/}"
+    download_url="$base_url/$version/binaries/$archive_name"
+  fi
+
+  if [[ -e "$target" && $force -eq 0 ]]; then
+    note "version '$version_name' already exists"
+    return 0
+  fi
+
+  local tmp_root
+  tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/mvnenv-install.XXXXXX")"
+  local archive_path="$tmp_root/$archive_name"
+  local extract_dir="$tmp_root/extract"
+  mkdir -p "$extract_dir" "$install_root"
+
+  note "downloading $download_url"
+  if ! download_file "$download_url" "$archive_path"; then
+    rm -rf "$tmp_root"
+    err "failed to download archive (url: $download_url)"
+  fi
+
+  if ! tar -xzf "$archive_path" -C "$extract_dir"; then
+    rm -rf "$tmp_root"
+    err "failed to extract archive: $archive_path"
+  fi
+
+  local extracted_home
+  if ! extracted_home="$(discover_maven_home "$extract_dir")"; then
+    rm -rf "$tmp_root"
+    err "archive does not look like a Maven binary distribution"
+  fi
+
+  if [[ -d "$install_home" ]]; then
+    if [[ $force -eq 0 ]]; then
+      rm -rf "$tmp_root"
+      err "install path already exists: $install_home (use --force to replace)"
+    fi
+    rm -rf "$install_home"
+  fi
+
+  mv "$extracted_home" "$install_home"
+
+  if [[ -e "$target" ]]; then
+    rm -f "$target"
+  fi
+  ln -s "$install_home" "$target"
+
+  rm -rf "$tmp_root"
+  note "installed $version_name -> $install_home"
+}
+
+cmd_remove() {
+  [[ $# -eq 1 ]] || err "usage: mvnenv remove <version>"
+  local v="$1"
+  [[ "$v" != "system" ]] || err "cannot remove system"
+  local target="$MVNENV_VERSIONS_DIR/$v"
+  [[ -e "$target" ]] || err "unknown version '$v'"
+  rm -f "$target"
+  note "removed $v"
+}
+
+cmd_versions() {
+  ensure_dirs
+  resolve_version
+
+  local current="$RESOLVED_VERSION"
+  local v
+
+  if [[ "$current" == "system" ]]; then
+    printf '* system\n'
+  else
+    printf '  system\n'
+  fi
+
+  local found_any=0
+  while IFS= read -r v; do
+    found_any=1
+    if [[ "$v" == "$current" ]]; then
+      printf '* %s\n' "$v"
+    else
+      printf '  %s\n' "$v"
+    fi
+  done < <(ls -1 "$MVNENV_VERSIONS_DIR" 2>/dev/null | sort)
+
+  if [[ $found_any -eq 0 ]]; then
+    return 0
+  fi
+}
+
+cmd_global() {
+  ensure_dirs
+  [[ $# -eq 1 ]] || err "usage: mvnenv global <version|--unset>"
+
+  if [[ "$1" == "--unset" ]]; then
+    rm -f "$MVNENV_GLOBAL_FILE"
+    note "global version unset"
+    return 0
+  fi
+
+  assert_known_version "$1"
+  printf '%s\n' "$1" > "$MVNENV_GLOBAL_FILE"
+  note "global -> $1"
+}
+
+cmd_local() {
+  [[ $# -eq 1 ]] || err "usage: mvnenv local <version|--unset>"
+
+  if [[ "$1" == "--unset" ]]; then
+    rm -f "$MVNENV_LOCAL_FILENAME"
+    note "removed $MVNENV_LOCAL_FILENAME"
+    return 0
+  fi
+
+  assert_known_version "$1"
+  printf '%s\n' "$1" > "$MVNENV_LOCAL_FILENAME"
+  note "local -> $1"
+}
+
+cmd_shell() {
+  [[ $# -eq 1 ]] || err "usage: mvnenv shell <version|--unset>"
+  if [[ "$1" == "--unset" ]]; then
+    echo 'unset MVNENV_VERSION'
+    return 0
+  fi
+  assert_known_version "$1"
+  printf 'export MVNENV_VERSION=%q\n' "$1"
+}
+
+cmd_current() {
+  resolve_version
+
+  if [[ "$RESOLVED_VERSION" == "system" ]]; then
+    echo "system"
+    return 0
+  fi
+
+  if ! version_exists "$RESOLVED_VERSION"; then
+    err "resolved version '$RESOLVED_VERSION' does not exist (source: $RESOLVED_SOURCE)"
+  fi
+
+  printf '%s (set by %s)\n' "$RESOLVED_VERSION" "$RESOLVED_SOURCE"
+}
+
+cmd_which() {
+  local cmd="${1:-mvn}"
+  [[ $# -le 1 ]] || err "usage: mvnenv which [command]"
+  resolve_version
+
+  if [[ "$RESOLVED_VERSION" != "system" ]]; then
+    version_exists "$RESOLVED_VERSION" || err "resolved version '$RESOLVED_VERSION' does not exist"
+  fi
+
+  local path
+  path=$(command_path_for_version "$RESOLVED_VERSION" "$cmd") || err "unable to find '$cmd' for version '$RESOLVED_VERSION'"
+  printf '%s\n' "$path"
+}
+
+cmd_exec() {
+  [[ $# -ge 1 ]] || err "usage: mvnenv exec <command> [args...]"
+  local cmd="$1"
+  shift
+
+  resolve_version
+  if [[ "$RESOLVED_VERSION" != "system" ]]; then
+    version_exists "$RESOLVED_VERSION" || err "resolved version '$RESOLVED_VERSION' does not exist"
+  fi
+
+  local bin
+  bin=$(command_path_for_version "$RESOLVED_VERSION" "$cmd") || err "unable to find '$cmd' for version '$RESOLVED_VERSION'"
+
+  if [[ "$RESOLVED_VERSION" == "system" ]]; then
+    exec "$bin" "$@"
+  else
+    local home
+    home=$(abspath "$MVNENV_VERSIONS_DIR/$RESOLVED_VERSION")
+    MAVEN_HOME="$home" exec "$bin" "$@"
+  fi
+}
+
+cmd_rehash() {
+  ensure_dirs
+  local runner
+  runner=$(printf '%q' "$MVNENV_SELF_PATH")
+
+  cat > "$MVNENV_SHIMS_DIR/mvn" <<SHIM
+#!/usr/bin/env bash
+set -euo pipefail
+exec $runner exec mvn "\$@"
+SHIM
+
+  cat > "$MVNENV_SHIMS_DIR/mvnDebug" <<SHIM
+#!/usr/bin/env bash
+set -euo pipefail
+exec $runner exec mvnDebug "\$@"
+SHIM
+
+  chmod +x "$MVNENV_SHIMS_DIR/mvn" "$MVNENV_SHIMS_DIR/mvnDebug"
+  note "shims rebuilt at $MVNENV_SHIMS_DIR"
+}
+
+cmd_doctor() {
+  ensure_dirs
+  local ok=1
+
+  echo "[INFO] MVNENV_ROOT=$MVNENV_ROOT"
+
+  if command -v mvnenv >/dev/null 2>&1; then
+    echo "[OK]   mvnenv executable in PATH"
+  else
+    echo "[WARN] mvnenv executable not found in PATH"
+    ok=0
+  fi
+
+  if [[ ":$PATH:" == *":$MVNENV_SHIMS_DIR:"* ]]; then
+    echo "[OK]   shims path is in PATH"
+  else
+    echo "[WARN] shims path not found in PATH"
+    ok=0
+  fi
+
+  if [[ -x "$MVNENV_SHIMS_DIR/mvn" ]]; then
+    echo "[OK]   mvn shim exists"
+  else
+    echo "[WARN] mvn shim missing (run: mvnenv rehash)"
+    ok=0
+  fi
+
+  resolve_version
+  echo "[INFO] active version: $RESOLVED_VERSION (source: $RESOLVED_SOURCE)"
+
+  if [[ $ok -eq 1 ]]; then
+    echo "[OK]   setup looks good"
+    return 0
+  fi
+
+  echo "[WARN] setup is incomplete"
+  return 1
+}
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+
+  case "$cmd" in
+    init) cmd_init "$@" ;;
+    root) cmd_root "$@" ;;
+    add) cmd_add "$@" ;;
+    install) cmd_install "$@" ;;
+    remove|rm|uninstall) cmd_remove "$@" ;;
+    versions) cmd_versions "$@" ;;
+    global) cmd_global "$@" ;;
+    local) cmd_local "$@" ;;
+    shell) cmd_shell "$@" ;;
+    current|version-name) cmd_current "$@" ;;
+    which) cmd_which "$@" ;;
+    exec) cmd_exec "$@" ;;
+    rehash) cmd_rehash "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    help|-h|--help) usage ;;
+    *) err "unknown command '$cmd' (run: mvnenv help)" ;;
+  esac
+}
+
+main "$@"
